@@ -11,15 +11,21 @@ Works with `amplifier-module-tool-todo` to create an AI accountability loop with
 ## How It Works
 
 1. **Tracks tool usage** via `tool:post` events to detect recent todo tool usage
-2. **Hook triggers** on `provider:request` event (before each LLM call)
-3. **Checks** for `coordinator.todo_state` (populated by tool-todo)
+2. **Refreshes** the reminder body on every `provider:request` event from
+   `coordinator.todo_state` (populated by tool-todo)
+3. **Uses instruction assembly when available**: registers the optional
+   `context.instructions.v1` source during mount and supplies a detached
+   `before_human` snapshot. Context emits it as a system message.
 4. **Generates adaptive reminder**:
    - If todo tool not used recently (last 3 tools): Gentle reminder to consider using it
    - If todos exist: Shows current todo list with ✓/→/☐ symbols
-5. **Appends to last tool result** (if applicable) or creates new message as fallback
-6. **AI sees** contextual reminder attached to tool output
+5. **Preserves legacy delivery**: only an active v1 route suppresses the
+   existing append-to-tool-result injection; missing, pending, and legacy
+   routes retain it unchanged.
 
-**Key insight:** By appending to the last tool result instead of creating a separate message, the reminder feels less intrusive and more contextual. The adaptive messaging prevents over-compliance while maintaining awareness.
+**Key insight:** The v1 source gives context a current, system-level reminder
+without storing it in history. Legacy sessions keep the established
+append-to-tool-result behavior, so the reminder remains contextual there too.
 
 ## Installation
 
@@ -97,7 +103,11 @@ Here are the existing contents of your todo list:
 - → = in_progress (shows activeForm instead of content)
 - ☐ = pending
 
-**Placement:** Appended to the last tool result message for contextual awareness, falls back to new message if needed.
+**Placement:** With `context.instructions.v1`, the refreshed snapshot is a
+system instruction immediately before the human/delegation input. Without the
+capability, or before its v1 route is active, it is appended to the last tool
+result message for contextual awareness and falls back to a new message if
+needed.
 
 ## Example: Multi-Step Accountability Within Single Turn
 
@@ -202,7 +212,8 @@ The hook adapts its messaging based on recent tool usage:
 
 ### Contextual Placement
 
-Reminders are appended to tool results for natural context flow:
+Legacy reminders are appended to tool results for natural context flow. The v1
+source instead uses its canonical `before_human` placement:
 
 - ✅ Feels less intrusive than separate messages
 - ✅ Reminder appears right after the relevant action
@@ -210,11 +221,12 @@ Reminders are appended to tool results for natural context flow:
 
 ### Ephemeral Injection
 
-Context injection is **not stored** in conversation history. It's injected fresh before each LLM request, so:
+Context injection is **not stored** in conversation history. It is rendered
+fresh before each LLM request, so:
 
 - ✅ No context pollution from old states
 - ✅ Only latest plan visible
-- ✅ Automatic cleanup (nothing to persist)
+- ✅ An empty current reminder clears the v1 snapshot instead of replaying an old one
 
 ### Session-Scoped
 

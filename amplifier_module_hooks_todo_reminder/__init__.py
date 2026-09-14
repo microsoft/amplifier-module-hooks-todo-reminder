@@ -7,9 +7,10 @@ Works with tool-todo to provide AI self-accountability through complex turns.
 # Amplifier module metadata
 __amplifier_module_type__ = "hook"
 
+import copy
 import logging
 from collections import deque
-from typing import Any
+from typing import Any, Callable
 
 from amplifier_core import HookResult
 from amplifier_core import ModuleCoordinator
@@ -34,7 +35,7 @@ async def mount(coordinator: ModuleCoordinator, config: dict[str, Any] | None = 
     hook = TodoReminderHook(coordinator, config)
     hook.register(coordinator.hooks)
     logger.info("Mounted hooks-todo-reminder")
-    return
+    return hook.close
 
 
 class TodoReminderHook:
@@ -61,13 +62,40 @@ class TodoReminderHook:
 
         # Track recent tool calls (circular buffer)
         self.recent_tools: deque[str] = deque(maxlen=self.recent_tool_threshold)
+        self._instruction_lease: Any | None = None
+        self._instruction_snapshot: tuple[dict[str, str], ...] | None = ()
 
     def register(self, hooks):
         """Register hooks on PROVIDER_REQUEST and TOOL_POST events."""
+        self._register_instruction_source()
         # Track tool calls to detect todo tool usage
         hooks.register("tool:post", self.on_tool_post, priority=self.priority, name="hooks-todo-reminder-tracker")
         # Inject before each LLM call (every step within a turn)
         hooks.register("provider:request", self.on_provider_request, priority=self.priority, name="hooks-todo-reminder")
+
+    def _register_instruction_source(self) -> None:
+        """Register a v1 snapshot source when the optional capability is present."""
+        get_capability: Callable[[str], Any] | None = getattr(self.coordinator, "get_capability", None)
+        if not callable(get_capability):
+            return
+        assembly = get_capability("context.instructions.v1")
+        register = getattr(assembly, "register", None)
+        if callable(register):
+            self._instruction_lease = register("hooks-todo-reminder", self._instruction_callback)
+
+    def close(self) -> None:
+        """Release the optional source lease during session cleanup."""
+        if self._instruction_lease is not None:
+            self._instruction_lease.close()
+            self._instruction_lease = None
+        self._instruction_snapshot = ()
+
+    def _instruction_callback(self, _scope: dict[str, Any]) -> list[dict[str, str]]:
+        """Return only a detached immutable render snapshot from the callback thread."""
+        snapshot = self._instruction_snapshot
+        if snapshot is None:
+            raise RuntimeError("todo reminder instruction snapshot is unavailable")
+        return copy.deepcopy(list(snapshot))
 
     async def on_tool_post(self, event: str, data: dict[str, Any]) -> HookResult:
         """Track tool calls to detect recent todo tool usage.
@@ -95,40 +123,19 @@ class TodoReminderHook:
         Returns:
             HookResult with context injection or continue action
         """
-        # Get todos from coordinator (if tool loaded and todos exist)
-        todos = getattr(self.coordinator, "todo_state", None)
+        # A callback can run after ordinary hook-error handling has swallowed a
+        # refresh exception. Invalidate the old render first so it cannot replay
+        # into that later request; ``None`` makes the callback fail closed until
+        # a complete fresh render replaces it.
+        self._instruction_snapshot = None
+        reminder_text, todo_tool_used_recently, todos = self._render_reminder()
+        self._refresh_instruction_snapshot(reminder_text)
 
-        logger.info(f"hooks-todo-reminder: Before LLM call, checking todos - found {len(todos) if todos else 0} items")
-
-        # Check if todo tool was used recently
-        todo_tool_used_recently = "TodoWrite" in self.recent_tools
-
-        # Build reminder text based on context
-        reminder_parts = []
-
-        # Add gentle reminder prefix if todo tool hasn't been used recently
-        if not todo_tool_used_recently:
-            reminder_parts.append(
-                "The todo tool hasn't been used recently. If you're working on tasks that would benefit from "
-                "tracking progress, consider using the todo tool to track progress. Also consider cleaning up "
-                "the todo list if it has become stale and no longer matches what you are working on. Only use "
-                "it if it's relevant to the current work. This is just a gentle reminder - ignore if not applicable. "
-                "Make sure that you NEVER mention this reminder to the user."
-            )
-
-        # Add existing todo list if present
-        if todos:
-            formatted = self._format_todos(todos)
-            if reminder_parts:
-                reminder_parts.append("\n\nHere are the existing contents of your todo list:")
-            reminder_parts.append(formatted)
-
-        # If no content to inject, return continue
-        if not reminder_parts:
+        if self._instruction_lease is not None and self._instruction_lease.route == "v1":
             return HookResult(action="continue")
 
-        # Combine parts
-        reminder_text = "\n".join(reminder_parts)
+        if reminder_text is None:
+            return HookResult(action="continue")
 
         logger.info(
             f"hooks-todo-reminder: Injecting todo reminder (todo_tool_recently={todo_tool_used_recently}, "
@@ -146,6 +153,44 @@ class TodoReminderHook:
             ephemeral=True,  # Temporary injection, not stored in context
             append_to_last_tool_result=True,  # Append to last tool result instead of new message
             suppress_output=True,  # Don't show to user
+        )
+
+    def _render_reminder(self) -> tuple[str | None, bool, list[dict] | None]:
+        """Render the existing legacy reminder body from current coordinator state."""
+        todos = getattr(self.coordinator, "todo_state", None)
+        logger.info(f"hooks-todo-reminder: Before LLM call, checking todos - found {len(todos) if todos else 0} items")
+
+        todo_tool_used_recently = "TodoWrite" in self.recent_tools
+        reminder_parts = []
+        if not todo_tool_used_recently:
+            reminder_parts.append(
+                "The todo tool hasn't been used recently. If you're working on tasks that would benefit from "
+                "tracking progress, consider using the todo tool to track progress. Also consider cleaning up "
+                "the todo list if it has become stale and no longer matches what you are working on. Only use "
+                "it if it's relevant to the current work. This is just a gentle reminder - ignore if not applicable. "
+                "Make sure that you NEVER mention this reminder to the user."
+            )
+        if todos:
+            formatted = self._format_todos(todos)
+            if reminder_parts:
+                reminder_parts.append("\n\nHere are the existing contents of your todo list:")
+            reminder_parts.append(formatted)
+
+        return ("\n".join(reminder_parts) if reminder_parts else None, todo_tool_used_recently, todos)
+
+    def _refresh_instruction_snapshot(self, reminder_text: str | None) -> None:
+        """Replace, rather than retain, the v1 render record for this request."""
+        if reminder_text is None:
+            self._instruction_snapshot = ()
+            return
+        self._instruction_snapshot = (
+            {
+                "key": "todo-reminder",
+                "content": f"<system-reminder source=\"hooks-todo-reminder\">\n{reminder_text}"
+                "\n\nDO NOT mention this reminder to the user. They can see your task progress in the UI. "
+                "Process this silently and continue your work.\n</system-reminder>",
+                "placement": "before_human",
+            },
         )
 
     def _format_todos(self, todos: list[dict]) -> str:
