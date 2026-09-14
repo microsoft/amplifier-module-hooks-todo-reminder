@@ -85,6 +85,7 @@ async def test_v1_snapshot_refreshes_on_each_provider_request_and_clears() -> No
     assert (await hook.on_provider_request("provider:request", {})).action == "continue"
     first = assembly.callback({"request_id": "one"})
     assert first[0]["placement"] == "before_human"
+    assert first[0]["authority"] == "advisory"
     assert "☐ Write tests" in first[0]["content"]
 
     first[0]["content"] = "mutated by callback consumer"
@@ -159,6 +160,44 @@ async def test_legacy_and_pending_routes_preserve_legacy_delivery() -> None:
     records = assembly.callback({"request_id": "v1"})
     assert len(records) == 1
     assert "☐ Pending" in records[0]["content"]
+    assert records[0]["authority"] == "advisory"
+
+
+@pytest.mark.asyncio
+async def test_v1_authority_follows_inject_role_and_warns_once_for_assistant(caplog) -> None:
+    """System is authoritative; default and deprecated assistant roles are advisory."""
+    async def authority_for(inject_role: str | None) -> str:
+        assembly = _Assembly()
+        coordinator = _Coordinator(assembly)
+        config = {} if inject_role is None else {"inject_role": inject_role}
+        hook = TodoReminderHook(coordinator, config)
+        hook.register(coordinator.hooks)
+        coordinator.todo_state = [
+            {"content": "Task", "activeForm": "Working", "status": "pending"}
+        ]
+        assembly.lease.route = "v1"
+        await hook.on_provider_request("provider:request", {})
+        return assembly.callback({"request_id": inject_role or "default"})[0]["authority"]
+
+    assert await authority_for(None) == "advisory"
+    assert await authority_for("system") == "authoritative"
+
+    assembly = _Assembly()
+    coordinator = _Coordinator(assembly)
+    hook = TodoReminderHook(coordinator, {"inject_role": "assistant"})
+    hook.register(coordinator.hooks)
+    coordinator.todo_state = [{"content": "Task", "activeForm": "Working", "status": "pending"}]
+    assembly.lease.route = "v1"
+    await hook.on_provider_request("provider:request", {})
+    await hook.on_provider_request("provider:request", {})
+
+    assert assembly.callback({"request_id": "assistant"})[0]["authority"] == "advisory"
+    warnings = [
+        record.message
+        for record in caplog.records
+        if "inject_role='assistant' is advisory" in record.message
+    ]
+    assert len(warnings) == 1
 
 
 @pytest.mark.asyncio
@@ -206,6 +245,7 @@ async def test_optional_context_simple_source_assembles_single_system_record() -
 
     class V1Provider:
         instruction_layout_version = 1
+        instruction_layout_authority_v1 = True
 
     coordinator = Coordinator()
     context = context_module.SimpleContextManager(

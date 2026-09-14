@@ -15,7 +15,8 @@ Works with `amplifier-module-tool-todo` to create an AI accountability loop with
    `coordinator.todo_state` (populated by tool-todo)
 3. **Uses instruction assembly when available**: registers the optional
    `context.instructions.v1` source during mount and supplies a detached
-   `before_human` snapshot. Context emits it as a system message.
+   `before_human` snapshot. The default/user role is explicitly advisory;
+   configured `system` is authoritative.
 4. **Generates adaptive reminder**:
    - If todo tool not used recently (last 3 tools): Gentle reminder to consider using it
    - If todos exist: Shows current todo list with ✓/→/☐ symbols
@@ -23,8 +24,8 @@ Works with `amplifier-module-tool-todo` to create an AI accountability loop with
    existing append-to-tool-result injection; missing, pending, and legacy
    routes retain it unchanged.
 
-**Key insight:** The v1 source gives context a current, system-level reminder
-without storing it in history. Legacy sessions keep the established
+**Key insight:** The v1 source gives context a current reminder without storing
+it in history. Legacy sessions keep the established
 append-to-tool-result behavior, so the reminder remains contextual there too.
 
 ## Installation
@@ -53,7 +54,8 @@ hooks:
 
   - Context injection role
   - Options: "user" | "system" | "assistant"
-  - Recommended: "user" (tested to work correctly)
+  - `user` (the default) and `assistant` are advisory under v1; `assistant`
+    logs a one-time migration warning. `system` is authoritative.
 
 - **priority** (default: 10)
 

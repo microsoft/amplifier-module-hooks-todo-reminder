@@ -10,10 +10,10 @@ __amplifier_module_type__ = "hook"
 import copy
 import logging
 from collections import deque
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
-from amplifier_core import HookResult
-from amplifier_core import ModuleCoordinator
+from amplifier_core import HookResult, ModuleCoordinator
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +59,7 @@ class TodoReminderHook:
         self.inject_role = config.get("inject_role", "user")
         self.priority = config.get("priority", 10)
         self.recent_tool_threshold = config.get("recent_tool_threshold", 3)
+        self._assistant_advisory_warned = False
 
         # Track recent tool calls (circular buffer)
         self.recent_tools: deque[str] = deque(maxlen=self.recent_tool_threshold)
@@ -183,6 +184,13 @@ class TodoReminderHook:
         if reminder_text is None:
             self._instruction_snapshot = ()
             return
+        authority = "authoritative" if self.inject_role == "system" else "advisory"
+        if self.inject_role == "assistant" and not self._assistant_advisory_warned:
+            logger.warning(
+                "inject_role='assistant' is advisory under instruction layout v1; "
+                "configure inject_role='system' for authoritative delivery"
+            )
+            self._assistant_advisory_warned = True
         self._instruction_snapshot = (
             {
                 "key": "todo-reminder",
@@ -190,6 +198,7 @@ class TodoReminderHook:
                 "\n\nDO NOT mention this reminder to the user. They can see your task progress in the UI. "
                 "Process this silently and continue your work.\n</system-reminder>",
                 "placement": "before_human",
+                "authority": authority,
             },
         )
 
